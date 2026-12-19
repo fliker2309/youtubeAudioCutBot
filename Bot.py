@@ -5,14 +5,12 @@ import math
 import subprocess
 import shutil
 from pathlib import Path
-from collections import deque
+from urllib.parse import urlsplit
 import yaml
 import logging
+from logging.handlers import RotatingFileHandler
 from concurrent.futures import ThreadPoolExecutor
-import time
-import threading
 import uuid
-import glob
 
 from aiogram import Bot, Dispatcher, types
 from aiogram.filters import Command
@@ -20,9 +18,11 @@ from aiogram.types import FSInputFile
 import yt_dlp
 
 
-# Логи в UTF-8, чтобы на Windows не было кракозябр
+# Журнал ограничен по размеру, старые записи сохраняются в резервных файлах.
+BASE_DIR = Path(__file__).parent
+LOG_FILE = BASE_DIR / "bot.log"
 _log_fmt = '%(asctime)s - %(levelname)s - %(message)s'
-_handler = logging.FileHandler('bot.log', encoding='utf-8')
+_handler = RotatingFileHandler(LOG_FILE, maxBytes=1_000_000, backupCount=5, encoding="utf-8")
 _handler.setFormatter(logging.Formatter(_log_fmt))
 logging.root.addHandler(_handler)
 logging.root.setLevel(logging.INFO)
@@ -36,27 +36,56 @@ with open(config_path, encoding="utf-8") as f:
     cfg = yaml.safe_load(f)
 
 TOKEN = cfg.get("telegram_token")
-SEGMENT_MS = cfg.get("segment_length_ms", 10 * 60 * 1000)
-SEGMENT_S = SEGMENT_MS // 1000
-SPEED_OPTIONS = cfg.get("speed_options", [1.0, 1.25, 1.5, 1.75, 2.0])
-# Папка для временных файлов по задачам; подпапка на каждую задачу
-TMP_DIR = Path(__file__).parent / "tmp"
+if not isinstance(TOKEN, str) or not TOKEN.strip():
+    raise ValueError("В config.yaml не задан telegram_token")
+SEGMENT_MS = int(cfg.get("segment_length_ms", 10 * 60 * 1000))
+if SEGMENT_MS <= 0:
+    raise ValueError("segment_length_ms должен быть положительным числом")
+SEGMENT_S = SEGMENT_MS / 1000
+try:
+    SPEED_OPTIONS = [float(value) for value in cfg.get("speed_options", [1.0, 1.25, 1.5, 1.75, 2.0])]
+except (TypeError, ValueError) as exc:
+    raise ValueError("speed_options должен содержать числа") from exc
+if not SPEED_OPTIONS or any(not math.isfinite(v) or not 0.5 <= v <= 2.0 for v in SPEED_OPTIONS):
+    raise ValueError("Все значения speed_options должны находиться в диапазоне от 0.5 до 2.0")
+if len(set(SPEED_OPTIONS)) != len(SPEED_OPTIONS):
+    raise ValueError("В speed_options не должно быть повторяющихся значений")
+TMP_DIR = BASE_DIR / "tmp"
 # YouTube: клиенты без PO Token (см. PO Token Guide). Можно переопределить в config.yaml
 DEFAULT_YOUTUBE_PLAYER_CLIENTS = ['tv', 'tv_simply', 'tv_embedded', 'web_embedded', 'android_vr']
 YOUTUBE_PLAYER_CLIENTS = cfg.get("youtube_player_clients") or DEFAULT_YOUTUBE_PLAYER_CLIENTS
 
 bot = Bot(token=TOKEN)
 dp = Dispatcher()
-executor = ThreadPoolExecutor(max_workers=4)
+executor = ThreadPoolExecutor(max_workers=2)
 
 # --- Очереди и состояния ---
 task_queue: asyncio.Queue[tuple[str, int, int, float]] = asyncio.Queue(maxsize=10)
-pending_videos: dict[int, deque[tuple[str, int, int]]] = {}
-active_tasks_lock = threading.Lock()
+# task_id -> (chat_id, URL, ID исходного сообщения, ID сообщения с кнопками, user_id)
+pending_videos: dict[str, tuple[int, str, int, int, int]] = {}
 active_tasks: int = 0
+MAX_PENDING_PER_CHAT = 10
 
 def sanitize_filename(name: str) -> str:
-    return re.sub(r'[\\/*?:<>|\"]', "-", name)
+    cleaned = re.sub(r'[\\/*?:<>|"]', "-", name).strip(" .")
+    return cleaned[:150] or "audio"
+
+def is_youtube_url_message(text: str | None) -> bool:
+    """Проверяет, что в сообщении есть ссылка именно на YouTube."""
+    if not text:
+        return False
+    candidates = re.findall(
+        r"https?://[^\s<>]+|(?:www\.)?(?:youtube\.com|youtu\.be)/[^\s<>]+",
+        text,
+        flags=re.IGNORECASE,
+    )
+    for candidate in candidates:
+        candidate = candidate.rstrip(".,!?;:)]}")
+        parsed = urlsplit(candidate if "://" in candidate else f"https://{candidate}")
+        host = (parsed.hostname or "").lower().rstrip(".")
+        if host == "youtu.be" or host == "youtube.com" or host.endswith(".youtube.com"):
+            return True
+    return False
 
 def cleanup_work_dir(work_dir: Path) -> None:
     """Удаляет папку задачи со всем содержимым."""
@@ -88,24 +117,16 @@ def cleanup_legacy_temp_files():
     if cleaned_count > 0:
         logger.info(f"Очищено {cleaned_count} старых временных файлов")
 
-def clear_logs():
-    """Очищает файл логов после успешной обработки (без повторной записи в него)."""
-    try:
-        for h in list(logger.handlers):
-            try:
-                h.flush()
-            except Exception:
-                pass
-        root = logging.getLogger()
-        for h in list(root.handlers):
-            try:
-                h.flush()
-            except Exception:
-                pass
-        with open('bot.log', 'w', encoding='utf-8'):
-            pass
-    except Exception as e:
-        logger.error(f"Ошибка очистки логов: {e}")
+def speed_keyboard(task_id: str) -> types.InlineKeyboardMarkup:
+    rows, row = [], []
+    for i, speed in enumerate(SPEED_OPTIONS, 1):
+        row.append(types.InlineKeyboardButton(text=f"{speed}×", callback_data=f"speed:{task_id}:{speed}"))
+        if i % 2 == 0:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    return types.InlineKeyboardMarkup(inline_keyboard=rows)
 
 def speed_keyboard() -> types.InlineKeyboardMarkup:
     rows, row = [], []
@@ -123,42 +144,57 @@ async def cmd_start(message: types.Message):
     logger.info(f"Получена команда /start от пользователя {message.from_user.id}")
     await message.answer("Привет! Пришли ссылку на YouTube, выбери скорость — я поставлю задачу в очередь.")
 
-@dp.message(lambda m: 'youtube.com' in m.text or 'youtu.be' in m.text)
+@dp.message(lambda m: is_youtube_url_message(m.text))
 async def handle_link(message: types.Message):
-    logger.info(f"Получена ссылка от пользователя {message.from_user.id}: {message.text[:50]}...")
-    dq = pending_videos.setdefault(message.chat.id, deque())
-    speed_msg = await message.answer(
-        f"Ссылка #{len(dq)+1} в очереди. Выбери скорость:",
-        reply_markup=speed_keyboard()
-    )
-    dq.append((message.text.strip(), message.message_id, speed_msg.message_id))
-    logger.info(f"Ссылка добавлена в очередь для чата {message.chat.id}")
-
-@dp.callback_query(lambda c: c.data.startswith("speed:"))
-async def handle_speed(cb: types.CallbackQuery):
-    chat_id = cb.message.chat.id
-    logger.info(f"Получен выбор скорости от пользователя {cb.from_user.id}: {cb.data}")
-    dq = pending_videos.get(chat_id)
-    if not dq:
-        await cb.answer("Сначала отправь ссылку.", show_alert=True)
+    if not message.from_user:
         return
+    chat_id = message.chat.id
+    pending_count = sum(1 for item in pending_videos.values() if item[0] == chat_id)
+    if pending_count >= MAX_PENDING_PER_CHAT:
+        await message.answer("Слишком много ссылок ожидают выбора скорости. Сначала выбери скорость для предыдущих ссылок.")
+        return
+    logger.info("Получена ссылка от пользователя %s: %s...", message.from_user.id, message.text[:50])
+    task_id = uuid.uuid4().hex[:12]
+    speed_msg = await message.answer("Ссылка ожидает обработки. Выбери скорость:", reply_markup=speed_keyboard(task_id))
+    pending_videos[task_id] = (chat_id, message.text.strip(), message.message_id, speed_msg.message_id, message.from_user.id)
+    logger.info("Ссылка %s добавлена в список ожидающих для чата %s", task_id, chat_id)
 
-    speed = float(cb.data.split(":", 1)[1])
-    url, orig_msg_id, speed_msg_id = dq.popleft()
+@dp.callback_query(lambda c: bool(c.data) and c.data.startswith("speed:"))
+async def handle_speed(cb: types.CallbackQuery):
+    if not cb.message or not cb.from_user:
+        await cb.answer("Не удалось определить сообщение с выбором скорости.", show_alert=True)
+        return
     try:
-        logger.info(f"Добавляем задачу в очередь: URL={url[:50]}..., speed={speed}, chat_id={chat_id}")
-        await task_queue.put((url, chat_id, orig_msg_id, speed))
-        with active_tasks_lock:
-            total_tasks = task_queue.qsize() - 1 + active_tasks
-        logger.info(f"Задача добавлена в очередь. Всего задач: {total_tasks}")
-        await cb.message.answer(f"Задача на {speed}× принята. До тебя в очереди {total_tasks} видео.")
-        try:
-            await bot.delete_message(chat_id=chat_id, message_id=speed_msg_id)
-        except Exception as e:
-            logger.error(f"Ошибка удаления сообщения 'Выбери скорость': {e}")
+        _, task_id, speed_text = cb.data.split(":", 2)
+        speed = float(speed_text)
+    except (AttributeError, TypeError, ValueError):
+        await cb.answer("Некорректные данные кнопки. Отправь ссылку ещё раз.", show_alert=True)
+        return
+    pending = pending_videos.get(task_id)
+    if pending is None:
+        await cb.answer("Эта ссылка уже добавлена в очередь или устарела.", show_alert=True)
+        return
+    chat_id, url, orig_msg_id, speed_msg_id, owner_id = pending
+    if (cb.message.chat.id != chat_id or cb.message.message_id != speed_msg_id or cb.from_user.id != owner_id):
+        await cb.answer("Эта кнопка относится к другой задаче.", show_alert=True)
+        return
+    if speed not in SPEED_OPTIONS:
+        await cb.answer("Такой вариант скорости не предусмотрен.", show_alert=True)
+        return
+    tasks_ahead = task_queue.qsize() + active_tasks
+    try:
+        task_queue.put_nowait((url, chat_id, orig_msg_id, speed))
     except asyncio.QueueFull:
-        await cb.message.answer("Очередь переполнена, попробуй позже.")
-    await cb.answer()
+        await cb.answer("Очередь переполнена. Попробуй выбрать скорость чуть позже.", show_alert=True)
+        return
+    pending_videos.pop(task_id, None)
+    logger.info("Задача %s добавлена в очередь: speed=%s, chat_id=%s", task_id, speed, chat_id)
+    await cb.answer("Задача добавлена в очередь.")
+    await cb.message.answer(f"Задача на {speed}× принята. Перед ней задач: {tasks_ahead}.")
+    try:
+        await bot.delete_message(chat_id=chat_id, message_id=speed_msg_id)
+    except Exception:
+        logger.warning("Не удалось удалить сообщение с кнопками для задачи %s", task_id, exc_info=True)
 
 def _user_friendly_download_error(exc: Exception) -> str:
     """Превращает ошибку yt-dlp в понятное сообщение для пользователя."""
@@ -185,38 +221,29 @@ def _user_friendly_download_error(exc: Exception) -> str:
 
 async def task_worker():
     global active_tasks
-    logger.info("Task worker запущен")
+    logger.info("Рабочий обработчик очереди запущен")
     while True:
-        logger.info("Ожидание задачи из очереди...")
         url, chat_id, orig_msg_id, speed = await task_queue.get()
-        logger.info(f"Получена задача: URL={url[:50]}..., chat_id={chat_id}, speed={speed}")
-        
-        with active_tasks_lock:
-            active_tasks += 1
-        logger.info(f"Активных задач: {active_tasks}")
-
+        active_tasks += 1
         work_dir = TMP_DIR / uuid.uuid4().hex[:12]
-        work_dir.mkdir(parents=True, exist_ok=True)
         try:
-            # Пересылаем оригинальное сообщение
-            logger.info(f"Пересылаем оригинальное сообщение в чат {chat_id}")
-            await bot.forward_message(chat_id=chat_id, from_chat_id=chat_id, message_id=orig_msg_id)
-            
-            # Обрабатываем видео (все файлы — в work_dir)
-            logger.info(f"Начинаем обработку видео для чата {chat_id}")
+            work_dir.mkdir(parents=True, exist_ok=True)
+            logger.info("Начинаем задачу: chat_id=%s, speed=%s, URL=%s...", chat_id, speed, url[:50])
             await process_video(url, chat_id, orig_msg_id, speed, work_dir)
-            logger.info(f"Обработка видео завершена для чата {chat_id}")
-            
-        except Exception as e:
-            msg = str(e).strip()
-            error_msg = msg if msg.startswith("❌") else f"❌ Ошибка при обработке видео:\n{msg}"
-            await bot.send_message(chat_id=chat_id, text=error_msg)
-            logger.error(f"Ошибка обработки видео {url}: {e}")
-                
+            logger.info("Задача успешно завершена для чата %s", chat_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.exception("Ошибка обработки видео %s", url)
+            msg = str(exc).strip()
+            error_msg = msg if msg.startswith("❌") else f"❌ Ошибка при обработке видео:\\n{msg}"
+            try:
+                await bot.send_message(chat_id=chat_id, text=error_msg)
+            except Exception:
+                logger.exception("Не удалось отправить сообщение об ошибке в чат %s", chat_id)
         finally:
             task_queue.task_done()
-            with active_tasks_lock:
-                active_tasks -= 1
+            active_tasks -= 1
             cleanup_work_dir(work_dir)
 
 
@@ -235,7 +262,7 @@ def process_segment(input_file: str, start: float, duration: float, filter_str: 
 
 async def process_video(video_url: str, chat_id: int, orig_msg_id: int, speed: float, work_dir: Path):
     logger.info(f"process_video вызвана: URL={video_url[:50]}..., chat_id={chat_id}, speed={speed}")
-    loop = asyncio.get_event_loop()
+    loop = asyncio.get_running_loop()
 
     def blocking_download():
         try:
@@ -311,12 +338,12 @@ async def process_video(video_url: str, chat_id: int, orig_msg_id: int, speed: f
                     raise Exception("Файл не был загружен")
                 logger.info(f"Файл успешно загружен: {path}")
                 return path, safe_title
-        except Exception as e:
-            logger.error(f"Ошибка загрузки видео {video_url}: {e}")
-            raise Exception(_user_friendly_download_error(e))
         except UnicodeDecodeError as e:
-            logger.error(f"Ошибка кодировки при загрузке видео {video_url}: {e}")
-            raise Exception(f"Ошибка кодировки при загрузке видео: {e}")
+            logger.exception("Ошибка кодировки при загрузке видео %s", video_url)
+            raise Exception(f"Ошибка кодировки при загрузке видео: {e}") from e
+        except Exception as e:
+            logger.exception("Ошибка загрузки видео %s", video_url)
+            raise Exception(_user_friendly_download_error(e)) from e
 
     logger.info("Запускаем загрузку в отдельном потоке...")
     input_file, title_safe = await loop.run_in_executor(executor, blocking_download)
@@ -395,8 +422,7 @@ async def process_video(video_url: str, chat_id: int, orig_msg_id: int, speed: f
 
     if failed_segments == 0:
         await bot.send_message(chat_id=chat_id, text="Готово!")
-        # Очищаем логи только если все сегменты успешно доставлены
-        clear_logs()
+        # Журнал не очищаем: он нужен для разбора последующих сбоев.
     else:
         await bot.send_message(chat_id=chat_id, text=f"Готово, но с ошибками: {failed_segments} сегм.")
 
@@ -427,19 +453,22 @@ async def main():
         if stale.is_dir():
             cleanup_work_dir(stale)
     
-    # Создаем один воркер для последовательной обработки
-    logger.info("Создаем task worker...")
-    asyncio.create_task(task_worker())
-    
+    # Один рабочий обработчик сохраняет последовательную отправку фрагментов.
+    logger.info("Запускаем обработчик очереди...")
+    worker_task = asyncio.create_task(task_worker(), name="audio-task-worker")
     try:
         logger.info("Начинаем polling...")
         await dp.start_polling(bot, skip_updates=True)
-    except KeyboardInterrupt:
-        logger.info("Получен сигнал прерывания...")
-        cleanup_legacy_temp_files()
-        for stale in TMP_DIR.iterdir():
-            if stale.is_dir():
-                cleanup_work_dir(stale)
+    finally:
+        # Не прерываем FFmpeg и отправку файлов посреди принятой задачи.
+        logger.info("Ожидаем завершения принятых задач...")
+        await task_queue.join()
+        worker_task.cancel()
+        try:
+            await worker_task
+        except asyncio.CancelledError:
+            pass
+        executor.shutdown(wait=False, cancel_futures=True)
         logger.info("Бот остановлен")
 
 
