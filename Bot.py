@@ -97,26 +97,6 @@ def cleanup_work_dir(work_dir: Path) -> None:
     except Exception as e:
         logger.warning(f"Не удалось удалить папку {work_dir}: {e}")
 
-def cleanup_legacy_temp_files():
-    """Очищает старые временные файлы в корне проекта (на случай остатков до перехода на tmp/)."""
-    temp_patterns = [
-        'input_*.mp4', 'input_*.webm', 'input_*.m4a', 'input_*.mp3',
-        'input_*.part*', 'input_*.frag*', 'input_*.ytdl', 'input_*.info.json',
-        'input_*.temp*', 'input_*.tmp*', '*__*.mp3',
-    ]
-    base = Path(__file__).parent
-    cleaned_count = 0
-    for pattern in temp_patterns:
-        for file_path in base.glob(pattern):
-            try:
-                if file_path.is_file():
-                    file_path.unlink()
-                    cleaned_count += 1
-            except Exception as e:
-                logger.warning(f"Не удалось удалить {file_path}: {e}")
-    if cleaned_count > 0:
-        logger.info(f"Очищено {cleaned_count} старых временных файлов")
-
 def speed_keyboard(task_id: str) -> types.InlineKeyboardMarkup:
     rows, row = [], []
     for i, speed in enumerate(SPEED_OPTIONS, 1):
@@ -239,11 +219,13 @@ async def task_worker():
 def process_segment(input_file: str, start: float, duration: float, filter_str: str, output_file: str):
     """Обработка одного сегмента аудио"""
     cmd = [
-        'ffmpeg', '-y', '-ss', str(start), '-t', str(duration),
-        '-i', input_file, '-filter:a', filter_str, output_file
+        'ffmpeg', '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
+        '-ss', str(start), '-t', str(duration), '-i', input_file,
+        '-vn', '-filter:a', filter_str, '-c:a', 'libmp3lame', '-b:a', '96k',
+        output_file,
     ]
     try:
-        return subprocess.run(cmd, check=True, capture_output=True, text=True, encoding='utf-8', errors='ignore')
+        return subprocess.run(cmd, check=True, capture_output=True, text=True, encoding='utf-8', errors='ignore', timeout=900)
     except UnicodeDecodeError:
         # Если UTF-8 не работает, используем бинарный режим
         return subprocess.run(cmd, check=True, capture_output=True)
@@ -342,10 +324,10 @@ async def process_video(video_url: str, chat_id: int, orig_msg_id: int, speed: f
         cmd = ['ffprobe', '-v', 'error', '-show_entries', 'format=duration',
                '-of', 'default=noprint_wrappers=1:nokey=1', path]
         try:
-            return float(subprocess.check_output(cmd, encoding='utf-8', errors='ignore'))
+            return float(subprocess.check_output(cmd, encoding='utf-8', errors='ignore', timeout=30))
         except UnicodeDecodeError:
             # Если UTF-8 не работает, используем бинарный режим
-            result = subprocess.check_output(cmd)
+            result = subprocess.check_output(cmd, timeout=30)
             return float(result.decode('utf-8', errors='ignore').strip())
 
     logger.info("Получаем длительность видео...")
@@ -419,8 +401,8 @@ async def process_video(video_url: str, chat_id: int, orig_msg_id: int, speed: f
 def check_dependencies():
     """Проверяет наличие необходимых системных зависимостей"""
     try:
-        subprocess.run(['ffmpeg', '-version'], capture_output=True, check=True, encoding='utf-8', errors='ignore')
-        subprocess.run(['ffprobe', '-version'], capture_output=True, check=True, encoding='utf-8', errors='ignore')
+        subprocess.run(['ffmpeg', '-version'], capture_output=True, check=True, encoding='utf-8', errors='ignore', timeout=10)
+        subprocess.run(['ffprobe', '-version'], capture_output=True, check=True, encoding='utf-8', errors='ignore', timeout=10)
     except (subprocess.CalledProcessError, FileNotFoundError):
         raise RuntimeError("ffmpeg и ffprobe должны быть установлены в системе")
 
