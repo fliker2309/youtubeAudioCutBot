@@ -81,7 +81,10 @@ def is_youtube_url_message(text: str | None) -> bool:
     )
     for candidate in candidates:
         candidate = candidate.rstrip(".,!?;:)]}")
-        parsed = urlsplit(candidate if "://" in candidate else f"https://{candidate}")
+        try:
+            parsed = urlsplit(candidate if "://" in candidate else f"https://{candidate}")
+        except ValueError:
+            continue
         host = (parsed.hostname or "").lower().rstrip(".")
         if host == "youtu.be" or host == "youtube.com" or host.endswith(".youtube.com"):
             return True
