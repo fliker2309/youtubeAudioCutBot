@@ -128,17 +128,6 @@ def speed_keyboard(task_id: str) -> types.InlineKeyboardMarkup:
         rows.append(row)
     return types.InlineKeyboardMarkup(inline_keyboard=rows)
 
-def speed_keyboard() -> types.InlineKeyboardMarkup:
-    rows, row = [], []
-    for i, speed in enumerate(SPEED_OPTIONS, 1):
-        row.append(types.InlineKeyboardButton(text=f"{speed}×", callback_data=f"speed:{speed}"))
-        if i % 2 == 0:
-            rows.append(row)
-            row = []
-    if row:
-        rows.append(row)
-    return types.InlineKeyboardMarkup(inline_keyboard=rows)
-
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message):
     logger.info(f"Получена команда /start от пользователя {message.from_user.id}")
@@ -236,7 +225,7 @@ async def task_worker():
         except Exception as exc:
             logger.exception("Ошибка обработки видео %s", url)
             msg = str(exc).strip()
-            error_msg = msg if msg.startswith("❌") else f"❌ Ошибка при обработке видео:\\n{msg}"
+            error_msg = msg if msg.startswith("❌") else f"❌ Ошибка при обработке видео:\n{msg}"
             try:
                 await bot.send_message(chat_id=chat_id, text=error_msg)
             except Exception:
@@ -447,8 +436,7 @@ async def main():
     logger.info("Зависимости проверены успешно")
     
     TMP_DIR.mkdir(parents=True, exist_ok=True)
-    logger.info("Очищаем старые временные файлы...")
-    cleanup_legacy_temp_files()
+    logger.info("Проверяем временную папку задач...")
     for stale in TMP_DIR.iterdir():
         if stale.is_dir():
             cleanup_work_dir(stale)
