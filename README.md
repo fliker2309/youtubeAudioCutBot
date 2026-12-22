@@ -8,7 +8,7 @@ A Telegram bot that downloads audio from YouTube videos, speeds it up on request
 - ⚡ Select playback speed (1.0×, 1.25×, ..., 2.0×)
 - 🪓 Auto-split into segments (default 10 minutes per segment)
 - 📤 Receive segmented `.mp3` files in chat
-- 🧠 Asynchronous task queue with progress updates
+- 🧠 Asynchronous task queue with live download and processing progress
 - ✅ Smart file naming and sanitization
 
 ---
@@ -29,17 +29,20 @@ A Telegram bot that downloads audio from YouTube videos, speeds it up on request
 3. **Install FFmpeg**  
    Make sure `ffmpeg` and `ffprobe` are available in your system `PATH`.
 
-4. **Configure the bot** by editing `config.yaml`:
+4. **Install Deno**  
+   Install the Deno JavaScript runtime (version 2.3.0 or newer) and make sure `deno` is available in your system `PATH`. `yt-dlp` uses it with its EJS components to solve YouTube JavaScript challenges.
+
+5. **Configure the bot** by editing `config.yaml`:
    ```yaml
    telegram_token: "your_bot_token_here"
    segment_length_ms: 600000  # 10 minutes in milliseconds
    speed_options: [1.0, 1.25, 1.5, 1.75, 2.0]
-   # Опционально — клиенты YouTube (без PO Token). По умолчанию: tv, tv_simply, tv_embedded, web_embedded, android_vr
-   # youtube_player_clients: [tv, tv_simply, tv_embedded, web_embedded, android_vr]
+   # Опционально — клиенты YouTube. По умолчанию: mweb, android, ios, web
+   # youtube_player_clients: [mweb, android, ios, web]
    # При 403 можно добавить cookies: youtube_cookiefile: "cookies.txt" или youtube_cookies_from_browser: "firefox"
    ```
 
-5. **Run the bot**:
+6. **Run the bot**:
    ```bash
    python Bot.py
    ```
