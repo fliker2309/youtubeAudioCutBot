@@ -52,7 +52,7 @@ if len(set(SPEED_OPTIONS)) != len(SPEED_OPTIONS):
     raise ValueError("В speed_options не должно быть повторяющихся значений")
 TMP_DIR = BASE_DIR / "tmp"
 # YouTube: клиенты без PO Token (см. PO Token Guide). Можно переопределить в config.yaml
-DEFAULT_YOUTUBE_PLAYER_CLIENTS = ['tv', 'tv_simply', 'tv_embedded', 'web_embedded', 'android_vr']
+DEFAULT_YOUTUBE_PLAYER_CLIENTS = ['mweb', 'android', 'ios', 'web']
 YOUTUBE_PLAYER_CLIENTS = cfg.get("youtube_player_clients") or DEFAULT_YOUTUBE_PLAYER_CLIENTS
 
 bot = Bot(token=TOKEN)
@@ -198,10 +198,15 @@ async def task_worker():
         url, chat_id, orig_msg_id, speed = await task_queue.get()
         active_tasks += 1
         work_dir = TMP_DIR / uuid.uuid4().hex[:12]
+        status_message: types.Message | None = None
         try:
             work_dir.mkdir(parents=True, exist_ok=True)
+            status_message = await bot.send_message(
+                chat_id=chat_id,
+                text="⏳ Задача запущена. Готовлюсь к загрузке аудио...",
+            )
             logger.info("Начинаем задачу: chat_id=%s, speed=%s, URL=%s...", chat_id, speed, url[:50])
-            await process_video(url, chat_id, orig_msg_id, speed, work_dir)
+            await process_video(url, chat_id, orig_msg_id, speed, work_dir, status_message)
             logger.info("Задача успешно завершена для чата %s", chat_id)
         except asyncio.CancelledError:
             raise
@@ -210,9 +215,16 @@ async def task_worker():
             msg = str(exc).strip()
             error_msg = msg if msg.startswith("❌") else f"❌ Ошибка при обработке видео:\n{msg}"
             try:
-                await bot.send_message(chat_id=chat_id, text=error_msg)
+                if status_message is not None:
+                    await status_message.edit_text(error_msg)
+                else:
+                    await bot.send_message(chat_id=chat_id, text=error_msg)
             except Exception:
-                logger.exception("Не удалось отправить сообщение об ошибке в чат %s", chat_id)
+                logger.exception("Не удалось обновить сообщение об ошибке в чате %s", chat_id)
+                try:
+                    await bot.send_message(chat_id=chat_id, text=error_msg)
+                except Exception:
+                    logger.exception("Не удалось отправить резервное сообщение об ошибке в чат %s", chat_id)
         finally:
             task_queue.task_done()
             active_tasks -= 1
@@ -234,67 +246,179 @@ def process_segment(input_file: str, start: float, duration: float, filter_str: 
         return subprocess.run(cmd, check=True, capture_output=True)
 
 
-async def process_video(video_url: str, chat_id: int, orig_msg_id: int, speed: float, work_dir: Path):
-    logger.info(f"process_video вызвана: URL={video_url[:50]}..., chat_id={chat_id}, speed={speed}")
+async def process_video(
+    video_url: str,
+    chat_id: int,
+    orig_msg_id: int,
+    speed: float,
+    work_dir: Path,
+    status_message: types.Message,
+):
+    logger.info("process_video вызвана: URL=%s..., chat_id=%s, speed=%s", video_url[:50], chat_id, speed)
     loop = asyncio.get_running_loop()
+    last_status_text: str | None = None
+
+    async def update_status(text: str) -> None:
+        """Обновляет одно сообщение о состоянии, не прерывая задачу при ошибке Telegram."""
+        nonlocal last_status_text
+        if text == last_status_text:
+            return
+        last_status_text = text
+        try:
+            await status_message.edit_text(text)
+        except Exception as exc:
+            # Ошибка обновления шкалы не должна останавливать загрузку или обработку.
+            logger.warning("Не удалось обновить сообщение о ходе задачи: %s", exc)
+
+    def make_progress_bar(completed: int, total: int, width: int = 10) -> str:
+        percent = max(0, min(100, completed / total * 100)) if total else 0
+        filled = round(width * percent / 100)
+        bar = "█" * filled + "░" * (width - filled)
+        return f"{bar} {percent:.0f}%"
+
+    def format_bytes(value: float | int | None) -> str:
+        if value is None:
+            return "неизвестно"
+        try:
+            amount = max(0.0, float(value))
+        except (TypeError, ValueError):
+            return "неизвестно"
+        for unit in ("Б", "КиБ", "МиБ", "ГиБ", "ТиБ"):
+            if amount < 1024 or unit == "ТиБ":
+                return f"{amount:.1f} {unit}"
+            amount /= 1024
+        return f"{amount:.1f} ТиБ"
+
+    def render_download_progress(data: dict[str, object]) -> str:
+        downloaded = data.get("downloaded_bytes")
+        total = data.get("total_bytes") or data.get("total_bytes_estimate")
+        try:
+            downloaded_value = float(downloaded or 0)
+        except (TypeError, ValueError):
+            downloaded_value = 0.0
+
+        lines = ["⬇️ Загружаю аудио с YouTube"]
+        try:
+            total_value = float(total) if total is not None else 0.0
+        except (TypeError, ValueError):
+            total_value = 0.0
+
+        if total_value > 0:
+            percent = max(0.0, min(100.0, downloaded_value / total_value * 100))
+            lines.append(make_progress_bar(int(percent), 100))
+            lines.append(f"{format_bytes(downloaded_value)} из {format_bytes(total_value)}")
+        else:
+            lines.append(f"Получено: {format_bytes(downloaded_value)}")
+
+        try:
+            speed_value = float(data.get("speed") or 0)
+        except (TypeError, ValueError):
+            speed_value = 0.0
+        if speed_value > 0:
+            lines.append(f"Скорость: {format_bytes(speed_value)}/с")
+
+        try:
+            eta_value = float(data.get("eta"))
+        except (TypeError, ValueError):
+            eta_value = -1
+        if eta_value >= 0:
+            eta_seconds = int(eta_value)
+            minutes, seconds = divmod(eta_seconds, 60)
+            eta_text = f"{minutes} мин. {seconds} сек." if minutes else f"{seconds} сек."
+            lines.append(f"Осталось примерно: {eta_text}")
+
+        return "\n".join(lines)
+
+    progress_queue: asyncio.Queue[dict[str, object]] = asyncio.Queue(maxsize=1)
+
+    def store_latest_progress(data: dict[str, object]) -> None:
+        """Оставляет только самые свежие данные, чтобы не накапливать очередь из потока."""
+        if progress_queue.full():
+            try:
+                progress_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+        progress_queue.put_nowait(data)
+
+    def progress_hook(data: dict) -> None:
+        """Вызывается yt-dlp в рабочем потоке; передаёт сведения в основной цикл asyncio."""
+        state = data.get("status")
+        if state not in {"downloading", "finished"}:
+            return
+        progress_data = {
+            "status": state,
+            "downloaded_bytes": data.get("downloaded_bytes"),
+            "total_bytes": data.get("total_bytes"),
+            "total_bytes_estimate": data.get("total_bytes_estimate"),
+            "speed": data.get("speed"),
+            "eta": data.get("eta"),
+        }
+        try:
+            loop.call_soon_threadsafe(store_latest_progress, progress_data)
+        except RuntimeError:
+            logger.debug("Цикл asyncio уже закрывается; обновление прогресса пропущено")
+
+    async def update_download_progress() -> None:
+        """Обновляет шкалу загрузки не чаще одного раза примерно в две секунды."""
+        while True:
+            latest = await progress_queue.get()
+            await asyncio.sleep(2)
+            while True:
+                try:
+                    latest = progress_queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+            await update_status(render_download_progress(latest))
 
     def blocking_download():
         try:
-            logger.info(f"Начинаем загрузку видео: {video_url[:50]}...")
-            # Все файлы задачи — в папке work_dir
-            filename_template = str(work_dir / 'input.%(ext)s')
-            logger.info(f"Шаблон имени файла: {filename_template}")
-            
+            logger.info("Начинаем загрузку видео: %s...", video_url[:50])
+            filename_template = str(work_dir / "input.%(ext)s")
+            logger.info("Шаблон имени файла: %s", filename_template)
+
             opts = {
-                'format': 'bestaudio/best',
-                'outtmpl': filename_template,
-                'quiet': True,
-                'no-playlist': True,
-                'noprogress': True,
-                'retries': 5,
-                'fragment_retries': 5,
-                'file_access_retries': 5,
-                'sleep_interval': 1,
-                'max_sleep_interval': 5,
-                'ignoreerrors': False,
-                'no_warnings': False,
-                # Один поток загрузки фрагментов — стабильнее, меньше шанс блокировки
-                'concurrent_fragment_downloads': 1,
-                'extractor_args': {
-                    'youtube': {
-                        'player_client': YOUTUBE_PLAYER_CLIENTS,
+                "format": "bestaudio/best",
+                "outtmpl": filename_template,
+                "quiet": True,
+                "no-playlist": True,
+                "noprogress": True,
+                "progress_hooks": [progress_hook],
+                "retries": 5,
+                "fragment_retries": 5,
+                "file_access_retries": 5,
+                "sleep_interval": 1,
+                "max_sleep_interval": 5,
+                "ignoreerrors": False,
+                "no_warnings": False,
+                # Один поток загрузки фрагментов — стабильнее, меньше шанс блокировки.
+                "concurrent_fragment_downloads": 1,
+                "extractor_args": {
+                    "youtube": {
+                        "player_client": YOUTUBE_PLAYER_CLIENTS,
                     }
                 },
-                'http_headers': {
-                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
-                                  '(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+                "http_headers": {
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                                  "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
                 },
-                'socket_timeout': 30,
+                "socket_timeout": 30,
             }
 
-            # Если задан PO Token (см. issue 12482/PO Token Guide) — используем
+            # Если задан PO Token (см. issue 12482/PO Token Guide) — используем.
             youtube_po_token = cfg.get("youtube_po_token")
             if youtube_po_token:
-                try:
-                    opts['extractor_args']['youtube']['po_token'] = [str(youtube_po_token)]
-                except Exception:
-                    pass
+                opts["extractor_args"]["youtube"]["po_token"] = [str(youtube_po_token)]
 
-            # Если хотим включить форматы без PO Token (может привести к 403, но иногда помогает)
+            # Включение форматов без PO Token может привести к 403.
             if cfg.get("youtube_formats_missing_pot"):
-                try:
-                    opts['extractor_args']['youtube']['formats'] = ['missing_pot']
-                except Exception:
-                    pass
+                opts["extractor_args"]["youtube"]["formats"] = ["missing_pot"]
 
-            # Cookies (часто критично против 403): либо cookiefile, либо cookies_from_browser
             cookiefile = cfg.get("youtube_cookiefile")
             if cookiefile:
                 opts["cookiefile"] = str(cookiefile)
 
             cookies_from_browser = cfg.get("youtube_cookies_from_browser")
             if cookies_from_browser:
-                # формат: "firefox" или "chrome", опционально можно передать как список в config
                 opts["cookiesfrombrowser"] = cookies_from_browser
 
             with yt_dlp.YoutubeDL(opts) as ydl:
@@ -302,63 +426,90 @@ async def process_video(video_url: str, chat_id: int, orig_msg_id: int, speed: f
                 info = ydl.extract_info(video_url, download=True)
                 logger.info("Информация о видео извлечена, проверяем результат...")
                 if not info:
-                    raise Exception("Не удалось получить информацию о видео")
-                title = info.get('title', 'audio')
+                    raise RuntimeError("Не удалось получить информацию о видео")
+                title = info.get("title", "audio")
                 safe_title = sanitize_filename(title)
-                logger.info(f"Название видео: {title}")
+                logger.info("Название видео: %s", title)
                 path = ydl.prepare_filename(info)
-                logger.info(f"Путь к файлу: {path}")
+                logger.info("Путь к файлу: %s", path)
                 if not path or not os.path.exists(path):
-                    raise Exception("Файл не был загружен")
-                logger.info(f"Файл успешно загружен: {path}")
+                    raise RuntimeError("Файл не был загружен")
+                logger.info("Файл успешно загружен: %s", path)
                 return path, safe_title
-        except UnicodeDecodeError as e:
+        except UnicodeDecodeError as exc:
             logger.exception("Ошибка кодировки при загрузке видео %s", video_url)
-            raise Exception(f"Ошибка кодировки при загрузке видео: {e}") from e
-        except Exception as e:
+            raise RuntimeError(f"Ошибка кодировки при загрузке видео: {exc}") from exc
+        except Exception as exc:
             logger.exception("Ошибка загрузки видео %s", video_url)
-            raise Exception(_user_friendly_download_error(e)) from e
+            raise RuntimeError(_user_friendly_download_error(exc)) from exc
 
-    logger.info("Запускаем загрузку в отдельном потоке...")
-    input_file, title_safe = await loop.run_in_executor(executor, blocking_download)
-    logger.info(f"Загрузка завершена: {input_file}")
+    await update_status("⏳ Подключаюсь к YouTube и получаю сведения о видео...")
+    progress_task = asyncio.create_task(update_download_progress(), name="youtube-download-progress")
+    try:
+        logger.info("Запускаем загрузку в отдельном потоке...")
+        input_file, title_safe = await loop.run_in_executor(executor, blocking_download)
+    finally:
+        progress_task.cancel()
+        try:
+            await progress_task
+        except asyncio.CancelledError:
+            pass
+
+    logger.info("Загрузка завершена: %s", input_file)
+    await update_status("✅ Аудио загружено.\n⏳ Определяю длительность и готовлю фрагменты...")
 
     def get_duration(path: str) -> float:
-        cmd = ['ffprobe', '-v', 'error', '-show_entries', 'format=duration',
-               '-of', 'default=noprint_wrappers=1:nokey=1', path]
+        cmd = [
+            "ffprobe", "-v", "error", "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1", path,
+        ]
         try:
-            return float(subprocess.check_output(cmd, encoding='utf-8', errors='ignore', timeout=30))
+            return float(subprocess.check_output(
+                cmd, encoding="utf-8", errors="ignore", timeout=30
+            ))
         except UnicodeDecodeError:
-            # Если UTF-8 не работает, используем бинарный режим
             result = subprocess.check_output(cmd, timeout=30)
-            return float(result.decode('utf-8', errors='ignore').strip())
+            return float(result.decode("utf-8", errors="ignore").strip())
 
     logger.info("Получаем длительность видео...")
     duration = await loop.run_in_executor(executor, lambda: get_duration(input_file))
-    logger.info(f"Длительность видео: {duration} секунд")
+    if not math.isfinite(duration) or duration <= 0:
+        raise RuntimeError("Не удалось определить длительность загруженного аудио")
+    logger.info("Длительность видео: %s секунд", duration)
+
     segment_in_s = SEGMENT_S * speed
     total_segments = math.ceil(duration / segment_in_s)
-    logger.info(f"Будет создано {total_segments} сегментов по {segment_in_s} секунд каждый")
+    logger.info("Будет создано %s сегментов по %s секунд каждый", total_segments, segment_in_s)
 
-    def atempo_filter(s: float) -> str:
+    def atempo_filter(value: float) -> str:
         parts = []
-        while s > 2.0:
-            parts.append('atempo=2.0')
-            s /= 2.0
-        parts.append(f'atempo={s:.2f}')
-        return ','.join(parts)
+        while value > 2.0:
+            parts.append("atempo=2.0")
+            value /= 2.0
+        parts.append(f"atempo={value:.2f}")
+        return ",".join(parts)
 
     filter_str = atempo_filter(speed)
-
-    # Обрабатываем сегменты по порядку, чтобы не было путаницы с сортировкой
     logger.info("Начинаем обработку сегментов...")
+    await update_status(
+        "⚙️ Начинаю нарезку аудио.\n"
+        f"Всего фрагментов: {total_segments}."
+    )
+
     failed_segments = 0
+    sent_segments = 0
     for i in range(total_segments):
         start = i * segment_in_s
-        segment_num = f"{i+1:02d}"
+        segment_num = f"{i + 1:02d}"
         out_path = work_dir / f"{segment_num}__{title_safe}.mp3"
-        logger.info(f"Обрабатываем сегмент {i+1}/{total_segments}: {out_path.name}")
-        
+
+        await update_status(
+            "⚙️ Обработка и отправка аудио\n"
+            f"{make_progress_bar(sent_segments, total_segments)}\n"
+            f"Обрабатываю фрагмент {i + 1}/{total_segments}..."
+        )
+        logger.info("Обрабатываем сегмент %s/%s: %s", i + 1, total_segments, out_path.name)
+
         try:
             await loop.run_in_executor(
                 executor,
@@ -369,37 +520,56 @@ async def process_video(video_url: str, chat_id: int, orig_msg_id: int, speed: f
                 filter_str,
                 str(out_path),
             )
+            await update_status(
+                "📤 Отправляю аудио в Telegram\n"
+                f"{make_progress_bar(sent_segments, total_segments)}\n"
+                f"Отправляю фрагмент {i + 1}/{total_segments}..."
+            )
             await bot.send_audio(chat_id=chat_id, audio=FSInputFile(str(out_path)))
-            logger.info(f"Сегмент {i+1} отправлен в чат {chat_id}")
-        except subprocess.CalledProcessError as e:
-            logger.error(f"Ошибка обработки сегмента {i+1}: {e}")
-            await bot.send_message(chat_id=chat_id, text=f"Ошибка обработки сегмента {i+1}")
+            sent_segments += 1
+            logger.info("Сегмент %s отправлен в чат %s", i + 1, chat_id)
+            await update_status(
+                "📤 Отправка аудио в Telegram\n"
+                f"{make_progress_bar(sent_segments, total_segments)}\n"
+                f"Отправлено фрагментов: {sent_segments}/{total_segments}."
+            )
+        except subprocess.CalledProcessError as exc:
+            logger.error("Ошибка обработки сегмента %s: %s", i + 1, exc)
             failed_segments += 1
+            await update_status(
+                f"⚠️ Не удалось обработать фрагмент {i + 1}/{total_segments}. Продолжаю..."
+            )
             continue
-        except UnicodeDecodeError as e:
-            logger.error(f"Ошибка кодировки при обработке сегмента {i+1}: {e}")
-            await bot.send_message(chat_id=chat_id, text=f"Ошибка кодировки при обработке сегмента {i+1}")
+        except UnicodeDecodeError as exc:
+            logger.error("Ошибка кодировки при обработке сегмента %s: %s", i + 1, exc)
             failed_segments += 1
+            await update_status(
+                f"⚠️ Ошибка кодировки фрагмента {i + 1}/{total_segments}. Продолжаю..."
+            )
             continue
-        except Exception as e:
-            logger.error(f"Ошибка отправки/обработки сегмента {i+1}: {e}")
-            failed_segments += 1
+        except Exception as exc:
+            logger.exception("Ошибка отправки или обработки сегмента %s: %s", i + 1, exc)
             raise
         finally:
             if out_path.exists():
                 try:
                     out_path.unlink()
-                except Exception as e:
-                    logger.error(f"Не удалось удалить сегмент {out_path}: {e}")
-
-    # Папку work_dir удалит task_worker в finally
+                except Exception as exc:
+                    logger.error("Не удалось удалить сегмент %s: %s", out_path, exc)
 
     if failed_segments == 0:
-        await bot.send_message(chat_id=chat_id, text="Готово!")
-        # Журнал не очищаем: он нужен для разбора последующих сбоев.
+        await update_status(
+            "✅ Готово!\n"
+            f"Успешно отправлено фрагментов: {sent_segments}/{total_segments}."
+        )
     else:
-        await bot.send_message(chat_id=chat_id, text=f"Готово, но с ошибками: {failed_segments} сегм.")
+        await update_status(
+            "⚠️ Обработка завершена с ошибками.\n"
+            f"Успешно отправлено: {sent_segments}/{total_segments}.\n"
+            f"Не удалось обработать: {failed_segments}."
+        )
 
+    # Папку work_dir удалит task_worker в finally.
 
 def check_dependencies():
     """Проверяет наличие необходимых системных зависимостей"""
