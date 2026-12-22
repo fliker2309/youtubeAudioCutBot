@@ -1,5 +1,28 @@
-bot.log
+# Секреты и локальные настройки
 config.yaml
-.github
-__pycache__
+config.local.yaml
+.env
+.env.*
+!.env.example
+cookies*.txt
+
+# Виртуальные окружения
+.venv/
+venv/
+env/
+
+# Журналы и временные файлы
+*.log
+bot.log*
 tmp/
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Файлы операционной системы
+.DS_Store
+Thumbs.db
