@@ -257,15 +257,20 @@ async def process_video(
     logger.info("process_video вызвана: URL=%s..., chat_id=%s, speed=%s", video_url[:50], chat_id, speed)
     loop = asyncio.get_running_loop()
     last_status_text: str | None = None
+    last_status_update_at = 0.0
 
-    async def update_status(text: str) -> None:
-        """Обновляет одно сообщение о состоянии, не прерывая задачу при ошибке Telegram."""
-        nonlocal last_status_text
+    async def update_status(text: str, force: bool = False) -> None:
+        """Обновляет одно сообщение, ограничивая частоту обращений к Telegram."""
+        nonlocal last_status_text, last_status_update_at
         if text == last_status_text:
             return
-        last_status_text = text
+        now = loop.time()
+        if not force and now - last_status_update_at < 1.0:
+            return
         try:
             await status_message.edit_text(text)
+            last_status_text = text
+            last_status_update_at = loop.time()
         except Exception as exc:
             # Ошибка обновления шкалы не должна останавливать загрузку или обработку.
             logger.warning("Не удалось обновить сообщение о ходе задачи: %s", exc)
@@ -528,11 +533,6 @@ async def process_video(
             await bot.send_audio(chat_id=chat_id, audio=FSInputFile(str(out_path)))
             sent_segments += 1
             logger.info("Сегмент %s отправлен в чат %s", i + 1, chat_id)
-            await update_status(
-                "📤 Отправка аудио в Telegram\n"
-                f"{make_progress_bar(sent_segments, total_segments)}\n"
-                f"Отправлено фрагментов: {sent_segments}/{total_segments}."
-            )
         except subprocess.CalledProcessError as exc:
             logger.error("Ошибка обработки сегмента %s: %s", i + 1, exc)
             failed_segments += 1
@@ -560,13 +560,15 @@ async def process_video(
     if failed_segments == 0:
         await update_status(
             "✅ Готово!\n"
-            f"Успешно отправлено фрагментов: {sent_segments}/{total_segments}."
+            f"Успешно отправлено фрагментов: {sent_segments}/{total_segments}.",
+            force=True,
         )
     else:
         await update_status(
             "⚠️ Обработка завершена с ошибками.\n"
             f"Успешно отправлено: {sent_segments}/{total_segments}.\n"
-            f"Не удалось обработать: {failed_segments}."
+            f"Не удалось обработать: {failed_segments}.",
+            force=True,
         )
 
     # Папку work_dir удалит task_worker в finally.
