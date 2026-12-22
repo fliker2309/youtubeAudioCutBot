@@ -4,6 +4,7 @@ import asyncio
 import math
 import subprocess
 import shutil
+import time
 from pathlib import Path
 from urllib.parse import urlsplit
 import yaml
@@ -65,6 +66,7 @@ task_queue: asyncio.Queue[tuple[str, int, int, float]] = asyncio.Queue(maxsize=1
 pending_videos: dict[str, tuple[int, str, int, int, int]] = {}
 active_tasks: int = 0
 MAX_PENDING_PER_CHAT = 10
+DOWNLOAD_PROGRESS_INTERVAL = 10.0  # Не чаще одного обновления шкалы за 10 секунд
 
 def sanitize_filename(name: str) -> str:
     cleaned = re.sub(r'[\\/*?:<>|"]', "-", name).strip(" .")
@@ -345,11 +347,20 @@ async def process_video(
                 pass
         progress_queue.put_nowait(data)
 
+    last_progress_callback_at = 0.0
+
     def progress_hook(data: dict) -> None:
-        """Вызывается yt-dlp в рабочем потоке; передаёт сведения в основной цикл asyncio."""
+        """Передаёт сведения о загрузке в asyncio не чаще одного раза за 10 секунд."""
+        nonlocal last_progress_callback_at
         state = data.get("status")
         if state not in {"downloading", "finished"}:
             return
+
+        now = time.monotonic()
+        if now - last_progress_callback_at < DOWNLOAD_PROGRESS_INTERVAL:
+            return
+        last_progress_callback_at = now
+
         progress_data = {
             "status": state,
             "downloaded_bytes": data.get("downloaded_bytes"),
@@ -364,15 +375,9 @@ async def process_video(
             logger.debug("Цикл asyncio уже закрывается; обновление прогресса пропущено")
 
     async def update_download_progress() -> None:
-        """Обновляет шкалу загрузки не чаще одного раза примерно в две секунды."""
+        """Показывает только те обновления, которые уже прошли ограничение частоты."""
         while True:
             latest = await progress_queue.get()
-            await asyncio.sleep(2)
-            while True:
-                try:
-                    latest = progress_queue.get_nowait()
-                except asyncio.QueueEmpty:
-                    break
             await update_status(render_download_progress(latest))
 
     def blocking_download():
